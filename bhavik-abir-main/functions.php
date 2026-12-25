@@ -25,6 +25,7 @@ if ( ! defined( 'ABSPATH' ) ) { exit; }
 define( 'AB_THEME_VERSION', '1.7.6' );
 
 require_once __DIR__ . '/inc/material-supply-pages.php';
+require_once __DIR__ . '/inc/knowledge-style-cleanup.php';
 require_once __DIR__ . '/inc/navigation-mega-menu.php';
 
 /**
