@@ -180,4 +180,128 @@
     document.querySelectorAll('[data-repeater]').forEach(syncRepeater);
     syncRichFields();
   }, true);
+
+  /* ---- Paste clean-up -------------------------------------------------------
+   * Text copied from Word (or a web page) carries its own fonts, sizes, colours,
+   * spacing and Office markup. Pasting that as-is overrides the Knowledge article
+   * styling. Pasted HTML is reduced to the plain structure the theme styles:
+   * paragraphs, headings, bold/italic, lists, tables and safe links. Content that
+   * is already saved is not changed.
+   */
+  const PASTE_KEEP = new Set(['P', 'BR', 'STRONG', 'EM', 'UL', 'OL', 'LI', 'H2', 'H3', 'H4', 'BLOCKQUOTE', 'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TH', 'TD', 'A']);
+  const PASTE_RENAME = { B: 'STRONG', I: 'EM', H1: 'H2', H5: 'H4', H6: 'H4' };
+  const PASTE_DROP = new Set(['STYLE', 'SCRIPT', 'META', 'LINK', 'TITLE', 'HEAD', 'XML', 'O:P', 'IMG', 'VIDEO', 'AUDIO', 'IFRAME', 'OBJECT', 'EMBED', 'SVG', 'NOSCRIPT', 'TEMPLATE', 'BUTTON', 'INPUT', 'SELECT', 'TEXTAREA']);
+  const PASTE_EMPTY_CHECK = new Set(['P', 'H2', 'H3', 'H4', 'LI']);
+
+  function isSafePasteHref(href) {
+    return /^(https?:\/\/|mailto:|tel:|\/(?!\/)|#)/i.test(href);
+  }
+
+  function cleanPastedHtml(html) {
+    const doc = new DOMParser().parseFromString(String(html), 'text/html');
+    const isBlank = text => text.replace(/[\s\u00a0\u200b]+/g, '') === '';
+    const wrapWith = (tag, nodes) => {
+      const el = doc.createElement(tag);
+      nodes.forEach(node => el.appendChild(node));
+      return [el];
+    };
+    const convert = node => {
+      if (node.nodeType === 3) return [doc.createTextNode(node.nodeValue)];
+      if (node.nodeType !== 1) return [];
+      const tag = node.tagName;
+      const style = node.getAttribute('style') || '';
+      if (PASTE_DROP.has(tag) || /mso-list\s*:\s*ignore|display\s*:\s*none/i.test(style)) return [];
+
+      const name = PASTE_RENAME[tag] || tag;
+      let kids = [];
+      node.childNodes.forEach(child => { kids = kids.concat(convert(child)); });
+
+      if (!PASTE_KEEP.has(name)) {
+        // Unwrap span/font/div/etc. but keep bold and italic that the source applied through styles.
+        let result = kids;
+        if (result.length && /font-weight\s*:\s*(bold|[6-9]00)/i.test(style)) result = wrapWith('STRONG', result);
+        if (result.length && /font-style\s*:\s*italic/i.test(style)) result = wrapWith('EM', result);
+        return result;
+      }
+      if (name === 'A') {
+        const href = (node.getAttribute('href') || '').trim();
+        if (!kids.length || !isSafePasteHref(href)) return kids;
+        const link = doc.createElement('a');
+        link.setAttribute('href', href);
+        kids.forEach(kid => link.appendChild(kid));
+        return [link];
+      }
+
+      const el = doc.createElement(name);
+      kids.forEach(kid => el.appendChild(kid));
+      // Word uses empty paragraphs as spacers; the theme already spaces paragraphs.
+      if (PASTE_EMPTY_CHECK.has(name) && isBlank(el.textContent) && !el.querySelector('img')) return [];
+      return [el];
+    };
+
+    const out = doc.createElement('div');
+    let nodes = [];
+    doc.body.childNodes.forEach(child => { nodes = nodes.concat(convert(child)); });
+    nodes.forEach(node => {
+      if (node.nodeType === 3 && isBlank(node.nodeValue)) return;
+      out.appendChild(node);
+    });
+    return out.innerHTML;
+  }
+
+  function insertAsBlocks(html) {
+    const wpRef = window.wp;
+    if (!wpRef || !wpRef.blocks || !wpRef.data || !html.trim()) return false;
+    const blockEditor = wpRef.data.dispatch('core/block-editor');
+    if (!blockEditor || typeof blockEditor.insertBlocks !== 'function') return false;
+    const blocks = wpRef.blocks.rawHandler({ HTML: html });
+    if (!blocks || !blocks.length) return false;
+    blockEditor.insertBlocks(blocks);
+    return true;
+  }
+
+  function onKnowledgePaste(event) {
+    const target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    const richField = target.closest('.ab-rich-editable');
+    const blockCanvas = target.closest('.block-editor-writing-flow, .block-editor-block-list__layout');
+    if (!richField && !blockCanvas) return;
+
+    const data = event.clipboardData;
+    if (!data) return;
+    const html = data.getData('text/html');
+    // Plain-text pastes, and blocks copied inside the editor (they carry <!-- wp: markers), keep the default behaviour.
+    if (!html || /<!--\s*\/?wp:/i.test(html)) return;
+
+    const plain = data.getData('text/plain');
+    const clean = cleanPastedHtml(html);
+    const doc = target.ownerDocument;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+
+    if (blockCanvas) {
+      if (insertAsBlocks(clean)) return;
+    } else if (clean.trim()) {
+      doc.execCommand('insertHTML', false, clean);
+      return;
+    }
+    if (plain) doc.execCommand('insertText', false, plain);
+  }
+
+  document.addEventListener('paste', onKnowledgePaste, true);
+
+  // The block editor canvas can sit in an iframe on some WordPress versions; bind to it too.
+  const boundCanvasDocs = new WeakSet();
+  function bindCanvasFrame() {
+    const frame = document.querySelector('iframe[name="editor-canvas"]');
+    if (!frame) return;
+    try {
+      const frameDoc = frame.contentDocument;
+      if (!frameDoc || boundCanvasDocs.has(frameDoc)) return;
+      boundCanvasDocs.add(frameDoc);
+      frameDoc.addEventListener('paste', onKnowledgePaste, true);
+    } catch (_) { /* cross-origin or not ready yet */ }
+  }
+  document.addEventListener('pointerdown', bindCanvasFrame, true);
+  document.addEventListener('focusin', bindCanvasFrame, true);
 })();
